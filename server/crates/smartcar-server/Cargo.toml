@@ -22,6 +22,9 @@ tracing            = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [features]
-# Statically vendor OpenSSL — used for cross/board builds so the binary
-# has no runtime libssl dependency on the target.
+# Statically vendor OpenSSL (compile it from source). The aarch64 board build
+# does NOT use this — it dynamically links the board's system libssl.so.3
+# (see scripts/common.py:cargo_cross_build_cmd + server/Cross.toml). Kept for
+# host/cross *check* builds (e.g. scripts/review.py's x86_64 Focal cross-check,
+# whose image only has OpenSSL 1.1) where a self-contained link is convenient.
 openssl-vendored = ["aap-transport/openssl-vendored"]

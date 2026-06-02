@@ -1,10 +1,13 @@
-[target.aarch64-unknown-linux-gnu]
-image = "ghcr.io/cross-rs/aarch64-unknown-linux-gnu:main"
-pre-build = [
-    "dpkg --add-architecture arm64",
-    "apt-get update -qq",
-    "apt-get install -y --no-install-recommends protobuf-compiler libssl-dev:arm64 libdbus-1-dev:arm64",
-]
+# aarch64 (the board) is built from a custom Ubuntu 22.04 image — see
+# Dockerfile.cross-aarch64 for the full rationale. In short: the board runs
+# Debian 13 / trixie (OpenSSL 3.x), so smartcar-server now DYNAMICALLY links
+# libssl.so.3 / libcrypto.so.3 instead of statically vendoring OpenSSL (which
+# recompiled it from source on every deploy). The stock cross-rs image is
+# Ubuntu 20.04 / Focal (glibc 2.31, OpenSSL 1.1.1 only); jammy gives a
+# consistent glibc-2.35 aarch64 cross toolchain + arm64 OpenSSL 3.0.2.
+[target.aarch64-unknown-linux-gnu.dockerfile]
+file = "Dockerfile.cross-aarch64"
+context = "."
 
 # Used by the pre-push hook on non-Linux hosts to surface Linux-only deps
 # (bluer / libdbus-sys) that the macOS host build never compiles.

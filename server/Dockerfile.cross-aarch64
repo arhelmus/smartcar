@@ -1,0 +1,56 @@
+# Cross-compile image for aarch64-unknown-linux-gnu (smartcar-server on the board).
+#
+# Why a custom image instead of ghcr.io/cross-rs/aarch64-unknown-linux-gnu:
+#   The board runs Debian 13 / trixie with OpenSSL 3.x (libssl.so.3 / libcrypto.so.3),
+#   so smartcar-server must DYNAMICALLY link OpenSSL 3.x — no more `openssl/vendored`
+#   recompiling OpenSSL from source on every deploy. To emit a binary whose `NEEDED`
+#   is libssl.so.3 we must link against arm64 OpenSSL 3.x at build time. The stock
+#   cross-rs image is Ubuntu 20.04 / Focal (glibc 2.31, OpenSSL 1.1.1 only), and
+#   bolting jammy's OpenSSL 3 onto it forces a half-glibc-2.31 / half-2.35 toolchain
+#   that fails to link (libpthread/libc GLIBC_PRIVATE version skew).
+#
+#   Ubuntu 22.04 / jammy ships a fully *consistent* aarch64 cross toolchain: gcc-11
+#   with a glibc-2.35 sysroot, plus libssl-dev:arm64 (OpenSSL 3.0.2) and
+#   libdbus-1-dev:arm64 all at the same glibc. glibc 2.35 < the board's glibc, so
+#   every versioned symbol resolves at runtime too.
+#
+# cross (the tool) injects its own env at run time — CARGO_TARGET_*_LINKER,
+# PKG_CONFIG_ALLOW_CROSS, PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig,
+# CROSS_SYSROOT, etc. — so this image only has to provide the toolchain + arm64 libs.
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Restrict the default (amd64) sources to amd64 and add arm64 ports for the
+# cross libraries, so apt can satisfy both architectures.
+RUN set -eux; \
+    sed -i 's|^deb |deb [arch=amd64] |' /etc/apt/sources.list; \
+    dpkg --add-architecture arm64; \
+    printf 'deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy main universe\n\
+deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy-updates main universe\n\
+deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy-security main universe\n' \
+        > /etc/apt/sources.list.d/arm64-ports.list
+
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        ca-certificates \
+        pkg-config \
+        protobuf-compiler \
+        build-essential \
+        gcc-aarch64-linux-gnu \
+        g++-aarch64-linux-gnu \
+        libc6-dev-arm64-cross \
+        libssl-dev:arm64 \
+        libdbus-1-dev:arm64; \
+    rm -rf /var/lib/apt/lists/*
+
+# cross-rs's own base images export these; a custom dockerfile must set them
+# itself. They tell cargo which linker to use and let pkg-config resolve the
+# arm64 *.pc files (dbus-1, openssl) instead of the host's amd64 ones.
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+    CROSS_SYSROOT=/usr/aarch64-linux-gnu \
+    QEMU_LD_PREFIX=/usr/aarch64-linux-gnu \
+    PKG_CONFIG_ALLOW_CROSS=1 \
+    PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig \
+    PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig

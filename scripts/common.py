@@ -331,13 +331,15 @@ def server_binary_path(release: bool) -> Path:
 
 
 def cargo_cross_build_cmd(release: bool, flutter: bool = True) -> list[str]:
-    # Vendor OpenSSL statically: the cross toolchain links libssl 1.1 but the
-    # board (Debian 13) ships only libssl.so.3, so a dynamic link never
-    # resolves. Static vendoring makes the ARM binary self-contained.
-    features = "openssl-vendored"
+    # Dynamically link the system OpenSSL 3.x instead of recompiling OpenSSL
+    # from source on every deploy. The board (Debian 13 / trixie) ships
+    # libssl.so.3 / libcrypto.so.3, and the cross image's pre-build (see
+    # server/Cross.toml) provides matching arm64 OpenSSL 3.x dev files, so the
+    # ARM binary links `NEEDED libssl.so.3` / `libcrypto.so.3` — resolved by the
+    # board at runtime. No `--features openssl-vendored` (no static vendoring).
     cmd = [
         "cross", "build", "--target", CROSS_TARGET,
-        "--bin", "smartcar-server", "--features", features,
+        "--bin", "smartcar-server",
     ]
     if release:
         cmd.append("--release")
