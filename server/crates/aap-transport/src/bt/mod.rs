@@ -35,10 +35,10 @@ mod proto;
 mod rfcomm;
 mod wpa;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::net::TcpStream;
-use tracing::info;
+use tracing::{info, warn};
 
 pub use error::BtError;
 
@@ -55,11 +55,22 @@ pub struct BtConfig {
     /// branch of the unit template), so practically the board advertises
     /// for as long as it's powered.
     pub pair_wait_timeout: Duration,
-    /// Timeout for the RFCOMM client open. Default 8 s.
+    /// How long to wait for the AAWG RFCOMM channel to come up. The phone is the
+    /// RFCOMM client: `drive_aawg_dial` dials the car's AAWG on its live ACL
+    /// (never a cold page), and we also accept an inbound dial on the same
+    /// profile — whichever stream arrives first wins. Default 180 s — generous
+    /// enough to span several of the car's page / SDP-browse / disconnect cycles
+    /// while the operator works through the car's Android Auto UI.
     pub rfcomm_connect_timeout: Duration,
     /// Timeout for joining the HU's WiFi network. Default 25 s.
     pub wifi_join_timeout: Duration,
-    /// Timeout for DHCP lease on wlan0. Default 15 s.
+    /// Timeout for the DHCP lease on wlan0. Default 60 s — DHCP is slow on this
+    /// hardware: the Allwinner combo chip shares its radio between BT and WiFi,
+    /// and the car tears the BR/EDR link down right as we start DHCP, so early
+    /// DISCOVERs get dropped and networkd backs off (real BMW MGU18 capture:
+    /// carrier at +0 s, lease at +16 s). The old 15 s budget expired ~1 s before
+    /// the lease landed, erroring the whole bootstrap. The success path returns
+    /// the instant the lease arrives, so a generous ceiling only helps.
     pub dhcp_timeout: Duration,
     /// Timeout for the outbound TCP connect to the HU. Default 10 s.
     pub tcp_connect_timeout: Duration,
@@ -69,9 +80,9 @@ impl Default for BtConfig {
     fn default() -> Self {
         Self {
             pair_wait_timeout: Duration::from_secs(600),
-            rfcomm_connect_timeout: Duration::from_secs(8),
+            rfcomm_connect_timeout: Duration::from_secs(180),
             wifi_join_timeout: Duration::from_secs(25),
-            dhcp_timeout: Duration::from_secs(15),
+            dhcp_timeout: Duration::from_secs(60),
             tcp_connect_timeout: Duration::from_secs(10),
         }
     }
@@ -95,7 +106,29 @@ impl BtTransport {
         // mpsc receiver where the Profile's `NewConnection` callback
         // delivers any AAWG RFCOMM stream — inbound or outbound. The
         // whole bundle stays alive for the lifetime of `connect`.
-        let mut bundle = pair::open_adapter().await?;
+        // BlueZ can return org.bluez.Error.Busy (or the adapter object may be
+        // briefly absent) when we start right after bluetoothd on a fresh /
+        // power-cycled boot. Retry rather than crash and burn a systemd restart
+        // cycle — each failed attempt drops its partial Session, cleanly
+        // unregistering anything it set up.
+        let mut bundle = {
+            let mut last: Option<BtError> = None;
+            let mut ready = None;
+            for attempt in 1..=8u32 {
+                match pair::open_adapter().await {
+                    Ok(b) => {
+                        ready = Some(b);
+                        break;
+                    }
+                    Err(e) => {
+                        warn!(attempt, error = %e, "bt: open_adapter failed (BlueZ busy/not-ready?); retrying");
+                        last = Some(e);
+                        tokio::time::sleep(Duration::from_millis(750)).await;
+                    }
+                }
+            }
+            ready.ok_or_else(|| last.expect("retry loop ran at least once"))?
+        };
         let adapter = &bundle.adapter;
 
         // 2. Wait for a paired AAW peer to appear. On first boot the
@@ -105,76 +138,114 @@ impl BtTransport {
         // there and this returns immediately.
         let device = pair::wait_for_aaw_device(adapter, cfg.pair_wait_timeout).await?;
         let car_addr = device.address();
-        // Deliberately NOT calling `device.connect()` here — that's BlueZ's
-        // "ConnectAllProfiles" entry point, and it walks every UUID the
-        // peer advertises (HFP, HFP-AG, A2DP-sink, AVRCP, PBAP, MAP, …)
-        // attempting to bring each up. Cars expect those profiles to be
-        // *driven* by a real phone with handlers; arriving as a Class
-        // 0x6c020c phone and asking for HFP-AG that we don't speak made
-        // the Audi infotainment reboot mid-handshake (journal line:
-        // `a2dp-sink profile connect failed for <bmw>: Protocol not
-        // available` is the bluetoothd-side fingerprint). We only want
-        // AAWG, so we jump straight to the targeted ConnectProfile below.
 
-        // 3. Trigger BlueZ to open the AAWG RFCOMM connection.
+        // Trust the bonded peer. Hands-free car kits (BMW/Audi) won't reliably
+        // accept connections from — or initiate them to — an untrusted device,
+        // and our pairing path never set this. Real-car evidence: the BMW left
+        // us `Trusted: no` and never dialed us inbound. Best-effort; a failure
+        // here must not abort the bootstrap.
+        if let Err(e) = device.set_trusted(true).await {
+            warn!(%car_addr, error = %e, "bt: set_trusted(true) failed; continuing");
+        } else {
+            info!(%car_addr, "bt: marked car as trusted");
+        }
+
+        // We register our OWN HSP/HFP Audio-Gateway profiles as SLC responders
+        // in `open_adapter` (so the car classifies us as an awake phone), but we
+        // deliberately do NOT call `device.connect()` here — that's BlueZ's
+        // "ConnectAllProfiles" entry point, which would make US the client
+        // dialing every UUID the car advertises (HFP, A2DP-sink, AVRCP, PBAP,
+        // MAP, …) and driving profiles we don't speak. Arriving as a phone and
+        // asking for profiles we don't drive made the Audi infotainment reboot
+        // mid-handshake (`a2dp-sink profile connect failed … Protocol not
+        // available`). We only want AAWG, so we target just that UUID.
+
+        // 3. AAWG RFCOMM. Per docs/phone-bluetooth-handshake.md §3 the phone is
+        // the RFCOMM CLIENT: it dials the car's AA-Wireless channel. The car
+        // hosts the AAWG server and advertises its channel in SDP — confirmed by
+        // HCI capture, where the car's own SDP response carries `4de17a00`. The
+        // previous "inbound-only" stance deadlocked: the car waits for the phone
+        // to dial, the phone waited for the car, so AAWG never opened (HFP came
+        // up, then a flat 180 s timeout).
         //
-        // `device.connect_profile(AAWG_UUID)` is the idiomatic way to do
-        // this with bluer: BlueZ resolves the channel from its on-disk
-        // SDP cache (written at pair time), opens the RFCOMM connection
-        // to whatever channel the car advertised, and delivers the
-        // resulting `Stream` to our registered Profile's `NewConnection`
-        // callback. We don't have to know the channel ourselves.
-        //
-        // Per BlueZ docs `ConnectProfile` blocks until the profile is
-        // fully connected, so once the await returns, the Stream is
-        // already queued in `aawg_streams`. We then `recv()` it with a
-        // bounded timeout to cover the rare case where the callback
-        // didn't fire after a successful return (e.g. car closed the
-        // RFCOMM link before NewConnection delivery).
-        //
-        // If the car initiates inbound RFCOMM *before* we initiate
-        // outbound, the Stream is already queued and `recv()` returns
-        // immediately — same code path either direction.
-        let stream = match bundle.aawg_streams.try_recv() {
-            Ok(s) => {
-                info!(%car_addr, "bt: AAWG stream from prior inbound connect");
+        // So we DRIVE the dial (`drive_aawg_dial`) on the car's live ACL — never
+        // a cold page (that draws a Page Timeout and a re-pair thrash on a BMW).
+        // We ALSO keep our own AAWG Profile registered, so a car that dials
+        // inbound lands on the same `NewConnection` callback. Both outbound
+        // (BlueZ delivers our own `connect_profile` result to the profile) and
+        // inbound streams arrive on `aawg_streams`; first one wins.
+        let race_start = Instant::now();
+        info!(
+            %car_addr,
+            "bt: dialing the car's AAWG on its live ACL (phone = RFCOMM client) + accepting inbound"
+        );
+        // The dialer waits for the car's own RFCOMM session (HFP/HSP-AG accept,
+        // signalled via `ag_connected`) before dialing, so `connect_profile`
+        // reuses that session instead of colliding with the car's PSM-3 setup.
+        let dialer = tokio::spawn(pair::drive_aawg_dial(
+            device.clone(),
+            bundle.ag_connected.clone(),
+        ));
+        let stream = match tokio::time::timeout(
+            cfg.rfcomm_connect_timeout,
+            bundle.aawg_streams.recv(),
+        )
+        .await
+        {
+            Ok(Some(s)) => {
+                dialer.abort();
+                info!(
+                    %car_addr,
+                    elapsed_ms = race_start.elapsed().as_millis() as u64,
+                    "bt: AAWG RFCOMM stream ready"
+                );
                 s
             }
+            Ok(None) => {
+                dialer.abort();
+                return Err(BtError::Framing(
+                    "AAWG Profile channel closed without delivering a Stream".into(),
+                ));
+            }
             Err(_) => {
-                pair::connect_aawg_profile(&device).await?;
-                tokio::time::timeout(cfg.rfcomm_connect_timeout, bundle.aawg_streams.recv())
-                    .await
-                    .map_err(|_| BtError::ConnectTimeout)?
-                    .ok_or_else(|| {
-                        BtError::Framing(
-                            "AAWG Profile channel closed without delivering a Stream".into(),
-                        )
-                    })?
+                dialer.abort();
+                warn!(
+                    %car_addr,
+                    elapsed_ms = race_start.elapsed().as_millis() as u64,
+                    "bt: timed out waiting for AAWG RFCOMM (outbound dial + inbound accept)"
+                );
+                return Err(BtError::ConnectTimeout);
             }
         };
-        info!(%car_addr, "bt: RFCOMM stream ready, starting AAW handshake");
 
         let mut framed = rfcomm::Framed::from_stream(stream);
 
         // 4. Phone-side AAW handshake.
         let outcome = handshake::run_phone_side(&mut framed).await?;
-        // RFCOMM is closed implicitly when `framed` drops at end of scope;
-        // BlueZ tears the channel down cleanly.
-        drop(framed);
+        // The RFCOMM control channel has done its one job (the credential
+        // exchange). Shut it down gracefully (FIN + ~150 ms drain) before it
+        // drops, rather than a bare close — mirrors aa-proxy-rs. The `&mut`
+        // borrow from `run_phone_side` has ended, so we can consume `framed`.
+        framed.shutdown().await;
 
         // 5. Bring up wlan0 STA, join HU's AP, wait for DHCP.
         let _our_ip =
             wpa::join_hu_network(&outcome.creds, cfg.wifi_join_timeout, cfg.dhcp_timeout).await?;
 
-        // 6. TCP connect outward to the HU's AA listener.
-        info!(target = %outcome.hu_tcp_target, "bt: TCP connecting to HU");
+        // 6. TCP connect outward to the HU's AA listener (we are the client).
+        info!(hu = %outcome.hu_tcp_target, "bt: TCP connecting to HU");
         let stream = tokio::time::timeout(
             cfg.tcp_connect_timeout,
-            TcpStream::connect(outcome.hu_tcp_target),
+            TcpStream::connect(outcome.hu_tcp_target.as_str()),
         )
         .await
-        .map_err(|_| BtError::WifiJoin("TCP connect to HU timed out".into()))?
+        .map_err(|_| BtError::TcpConnectTimeout)?
         .map_err(BtError::Io)?;
+        // Disable Nagle on the real-car path — the AA control channel sends many
+        // small latency-sensitive frames. Best-effort; not fatal.
+        if let Err(e) = stream.set_nodelay(true) {
+            warn!(error = %e, "bt: set_nodelay(true) failed; proceeding");
+        }
 
         info!("bt: AAW bootstrap complete — handing off to TcpTransport");
         Ok(TcpTransport::new(stream))

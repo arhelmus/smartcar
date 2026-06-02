@@ -33,6 +33,17 @@ use super::proto::aaw::MessageId;
 /// SDP cache and opens the RFCOMM connection without us touching it).
 pub const AAWG_PROFILE_UUID: uuid::Uuid = uuid::uuid!("4de17a00-52cb-11e6-bdf4-0800200c9a66");
 
+/// Headset-Profile Audio-Gateway UUID — `0x1112`. This is the *phone* side of
+/// HSP (the car is the Headset, `0x1108`; it dials our AG). We register it as
+/// an accept-and-drop profile so the car classifies the board as an awake
+/// phone. Mirror of aa-proxy-rs's car-side HS registration (bluetooth.rs).
+pub const HSP_AG_UUID: uuid::Uuid = uuid::uuid!("00001112-0000-1000-8000-00805f9b34fb");
+
+/// Hands-Free-Profile Audio-Gateway UUID — `0x111f`. The HFP equivalent of
+/// [`HSP_AG_UUID`]; registered for the same accept-and-drop "I am a phone"
+/// identity reason.
+pub const HFP_AG_UUID: uuid::Uuid = uuid::uuid!("0000111f-0000-1000-8000-00805f9b34fb");
+
 /// Header is `[u16 length][u16 message_id]` — 4 bytes total.
 const HEADER_LEN: usize = 4;
 
@@ -45,10 +56,12 @@ pub struct Framed {
 impl Framed {
     /// Wrap an already-open RFCOMM `Stream` with the AAW frame codec.
     ///
-    /// The Stream comes from BlueZ's `Profile.NewConnection` callback (see
-    /// `pair::open_adapter` and `pair::connect_aawg_profile`) — either an
-    /// inbound car-initiated connection or our own outbound one. Either
-    /// way the AAW byte stream is identical from here on.
+    /// The Stream comes from BlueZ's `Profile.NewConnection` callback. The
+    /// PRIMARY path is now INBOUND: we present the AAWG RFCOMM as a server
+    /// (`role=Server`) and the car opens it on the live post-pair ACL it holds;
+    /// our drainer accepts it. (We no longer cold-page the car outbound — that
+    /// triggered a re-pair thrash and never opened RFCOMM; see `mod.rs` step 3.)
+    /// The AAW byte stream is identical from here on regardless of direction.
     pub fn from_stream(stream: Stream) -> Self {
         Self {
             stream,
@@ -141,6 +154,21 @@ impl Framed {
         }
         Ok(())
     }
+
+    /// Gracefully shut down the RFCOMM control channel after the bootstrap.
+    ///
+    /// The AAW handshake is a one-shot credential exchange; once the HU's
+    /// Wi-Fi creds are read the channel is done and the real session runs over
+    /// Wi-Fi/TCP. We send a FIN and give BlueZ ~150 ms to flush in-flight
+    /// frames before the `Stream` drops — mirroring aa-proxy-rs, which shuts
+    /// the RFCOMM down then sleeps before disconnecting (bluetooth.rs:914-917).
+    /// Errors are non-fatal (logged at debug).
+    pub async fn shutdown(mut self) {
+        if let Err(e) = self.stream.shutdown().await {
+            debug!(error = %e, "rfcomm: shutdown error (ignored)");
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
 }
 
 /// Format a byte slice as space-separated hex pairs (`00 11 22 33`).
@@ -164,6 +192,76 @@ fn fmt_hex_prefix(bytes: &[u8], max: usize) -> String {
         fmt_hex(bytes)
     } else {
         format!("{} … (+{} more)", fmt_hex(&bytes[..max]), bytes.len() - max)
+    }
+}
+
+/// Minimal HFP **Audio-Gateway** service-level-connection (SLC) responder.
+///
+/// A hands-free car (the HF) connects to our registered AG RFCOMM and runs the
+/// SLC AT handshake. A real phone answers it; our previous accept-and-drop stub
+/// did not, so the car never saw a "connected phone" and (hypothesis) never
+/// went on to open AAWG. Here we answer just enough of the handshake
+/// (`BRSF`/`CIND`/`CMER`/`CHLD`) and then HOLD the link open so the car
+/// considers a phone present. We advertise NO optional AG features (`+BRSF: 0`)
+/// to keep the handshake trivial — no codec/3-way/HF-indicator negotiation.
+///
+/// AT commands are CR-terminated; responses are `\r\n<payload>\r\n`. Everything
+/// we don't specifically handle gets a bare `OK` (permissive on purpose).
+pub async fn run_hfp_ag_slc(mut stream: Stream) {
+    let mut buf = [0u8; 512];
+    let mut acc = String::new();
+    loop {
+        let n = match stream.read(&mut buf).await {
+            Ok(0) => {
+                debug!("hfp-ag: HF closed the control channel");
+                return;
+            }
+            Ok(n) => n,
+            Err(e) => {
+                debug!(error = %e, "hfp-ag: read error");
+                return;
+            }
+        };
+        acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+        while let Some(pos) = acc.find('\r') {
+            let line: String = acc.drain(..=pos).collect();
+            let cmd = line.trim_matches(|c: char| c == '\r' || c == '\n' || c == ' ');
+            if cmd.is_empty() {
+                continue;
+            }
+            let reply = hfp_ag_reply(cmd);
+            debug!(cmd, "hfp-ag: HF command; replying SLC");
+            if let Err(e) = stream.write_all(reply.as_bytes()).await {
+                debug!(error = %e, "hfp-ag: write error");
+                return;
+            }
+            let _ = stream.flush().await;
+        }
+    }
+}
+
+/// Build the AG reply for one HF AT command (see [`run_hfp_ag_slc`]).
+fn hfp_ag_reply(cmd: &str) -> String {
+    const OK: &str = "\r\nOK\r\n";
+    if cmd.starts_with("AT+BRSF=") {
+        // AG features bitmap = 0 → no optional features → simplest SLC.
+        format!("\r\n+BRSF: 0\r\n{OK}")
+    } else if cmd.starts_with("AT+CIND=?") {
+        // Indicator definitions the HF expects before it reads values.
+        format!(
+            "\r\n+CIND: (\"service\",(0,1)),(\"call\",(0,1)),(\"callsetup\",(0,3)),\
+             (\"callheld\",(0,2)),(\"signal\",(0,5)),(\"roam\",(0,1)),(\"battchg\",(0,5))\r\n{OK}"
+        )
+    } else if cmd.starts_with("AT+CIND?") {
+        // Current values: in-service, no call, full signal, full battery.
+        format!("\r\n+CIND: 1,0,0,0,5,0,5\r\n{OK}")
+    } else if cmd.starts_with("AT+CHLD=?") {
+        format!("\r\n+CHLD: (0,1,2,3)\r\n{OK}")
+    } else if cmd.starts_with("AT+CGMI") {
+        format!("\r\nsmartcar\r\n{OK}")
+    } else {
+        // AT+CMER, AT+CMEE, AT+BAC, AT+BIND*, AT+VGS, AT+VGM, AT+XAPL, … → OK.
+        OK.to_string()
     }
 }
 

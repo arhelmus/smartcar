@@ -17,7 +17,6 @@
 //! replies with a canned `WifiVersionResponse`, so the state machine in
 //! [`run_phone_side`] only sees real AAW step messages.
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -40,8 +39,10 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Output of a successful handshake: where to TCP-connect once we're on the
 /// HU's WiFi, plus the credentials to give wpa_supplicant.
 pub struct HandshakeOutcome {
-    /// HU's listening address on the WiFi network it will create.
-    pub hu_tcp_target: SocketAddr,
+    /// HU's listening address (`host:port`) on the WiFi network it will
+    /// create. Kept as a string and resolved at `TcpStream::connect` time —
+    /// a literal IP (10.0.0.1) is the common case; a hostname also works.
+    pub hu_tcp_target: String,
     /// Credentials for the HU's WiFi AP (we are the STA).
     pub creds: WifiCreds,
 }
@@ -133,9 +134,7 @@ pub async fn run_phone_side(framed: &mut Framed) -> Result<HandshakeOutcome, BtE
         .await?;
 
     // Compose outcome.
-    let hu_tcp_target: SocketAddr = format!("{}:{}", start_req.ip_address, start_req.port)
-        .parse()
-        .map_err(|e| BtError::Framing(format!("HU WifiStartRequest had bad ip/port: {e}")))?;
+    let hu_tcp_target = format!("{}:{}", start_req.ip_address, start_req.port);
 
     let creds = WifiCreds {
         ssid: info_resp.ssid.clone(),

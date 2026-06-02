@@ -31,6 +31,9 @@ pub enum BtError {
     #[error("timeout waiting for RFCOMM connect")]
     ConnectTimeout,
 
+    #[error("timeout waiting for TCP connect to HU AA listener")]
+    TcpConnectTimeout,
+
     #[error("timeout waiting for RFCOMM read")]
     ReadTimeout,
 
@@ -42,9 +45,6 @@ pub enum BtError {
 
     #[error("Wi-Fi never associated/got an IP within timeout")]
     WifiTimeout,
-
-    #[error("Wi-Fi join failed: {0}")]
-    WifiJoin(String),
 
     #[error(
         "no paired AAW-capable device found within timeout — open the car's \

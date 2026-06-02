@@ -235,7 +235,11 @@ mirror here — it should:
 
 ## Implementation checklist
 
-- [ ] Adapter powered; **Class-of-Device = Phone**; HFP/HSP **AG** exposed.
+- [x] Adapter powered; **Class-of-Device = Phone** (set in `/etc/bluetooth/main.conf`
+      by the `bluetooth` ansible role; asserted at runtime in `pair::open_adapter`);
+      HFP/HSP **AG** exposed (`register_ag_dropper` for `0x1112` + `0x111f`,
+      accept-and-drop). *Whether accept-and-drop suffices vs a real AT responder is
+      the open Phase-4 spike question — see `docs/phone-bt-fix-plan.md`.*
 - [ ] `discoverable` + `pairable` + **Just Works agent** (accept car-initiated
       pairing); optionally also initiate pairing to a known car.
 - [ ] Register the **AA Wireless profile** (UUID `4de17a00-…`) so BlueZ can both
