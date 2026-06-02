@@ -36,5 +36,20 @@ ExecStart={{ smartcar_binary }} --transport {{ smartcar_transport }} --bridge {{
 Restart=on-failure
 RestartSec=5
 
+# Hardening (BT path: needs root to spawn wpa_supplicant + drive `ip link`;
+# AmbientCapabilities is a no-op while User=root but documents the
+# privilege surface for a future non-root run). NoNewPrivileges blocks
+# setuid/file-cap escalation from any child we exec — wpa_supplicant et al
+# inherit root from us, no new privs needed.
+User=root
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN
+NoNewPrivileges=true
+# Tmpfs scratch dir at /run/smartcar-server, auto-created and cleaned up
+# by systemd. Anything the bt module wants to drop transiently (e.g. the
+# old /run/aaw-wpa.conf — kept as-is for now to match the path baked into
+# the wpa module) could move here later.
+RuntimeDirectory=smartcar-server
+RuntimeDirectoryMode=0700
+
 [Install]
 WantedBy=multi-user.target

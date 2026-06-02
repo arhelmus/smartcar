@@ -26,17 +26,17 @@ mode_select_gpioline: 272
 mode_select_pin_label: "pin 37 (PI16)"
 
 # --- Journal --------------------------------------------------------------
-# /var/log/journal -> /var/log.hdd/journal; tuned to capture unclean
-# power-loss in the car (SyncIntervalSec is small so the last line of a
-# truncated boot is on disk).
-journal_persistent_path: /var/log.hdd/journal
+# armbian-ramlog is disabled (see roles/journal) so /var/log/journal lives on
+# the persistent root fs. Tuned to survive unclean power-loss in the car:
+# Storage=persistent + a small SyncIntervalSec so the last line of a truncated
+# boot is on disk (loses at most ~1 s on a hard reset).
 journal_max_use: 500M
 journal_sync_interval: 1s
 
 # --- smartcar-server ------------------------------------------------------
 smartcar_state_dir: /var/lib/smartcar
 smartcar_binary: /usr/local/bin/smartcar-server
-smartcar_rust_log: "info,aap_core=debug,aap_audio=debug,aap_transport=debug"
+smartcar_rust_log: "info,aap_core=debug,aap_audio=debug,aap_transport=debug,aap_transport::bt=trace,flight=info"
 
 # Which AA transport this board runs.
 #   bt  — Android Auto Wireless (BR/EDR + RFCOMM + WiFi). Default — most

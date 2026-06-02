@@ -52,6 +52,31 @@
     mode: "0644"
   notify: Restart bluetooth
 
+# Two HCI-level power knobs that kill inbound BR/EDR page on this board:
+# USB-attached controllers want `power/control=on` (disable runtime PM
+# suspend), UART-attached ones want `idle_timeout=0`. The rule file uses
+# `TEST==` so each attr is touched only when present, making the rule
+# safe on both controller types. udevadm trigger so the rule fires for
+# the already-enumerated hci0 without waiting for reboot.
+- name: Deploy BT power udev rule
+  ansible.builtin.copy:
+    src: 99-smartcar-bt-power.rules
+    dest: /etc/udev/rules.d/99-smartcar-bt-power.rules
+    owner: root
+    group: root
+    mode: "0644"
+  register: bluetooth_bt_power_udev
+
+- name: Reload udev rules  # noqa: no-handler
+  ansible.builtin.command: udevadm control --reload-rules
+  when: bluetooth_bt_power_udev.changed
+  changed_when: bluetooth_bt_power_udev.changed
+
+- name: Re-trigger bluetooth subsystem to apply BT power rule  # noqa: no-handler
+  ansible.builtin.command: udevadm trigger --subsystem-match=bluetooth --action=add
+  when: bluetooth_bt_power_udev.changed
+  changed_when: bluetooth_bt_power_udev.changed
+
 # rfkill state generally survives reboot on Debian, but we unblock here so
 # a fresh image (or a kernel that came up blocked) doesn't silently kill the
 # AAW path. `command` not `shell`; idempotent — rfkill returns 0 either way.

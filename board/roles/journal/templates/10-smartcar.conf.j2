@@ -1,6 +1,13 @@
 # Drop-in tuning for journald on the board.
-# Persistence is implicit: Storage=auto + /var/log/journal present.
-# SyncIntervalSec is small so a power-loss boot still has its last line on disk.
+#
+# Storage=persistent (NOT auto): the board has no RTC and is routinely
+# power-cut between test runs, so the live journal MUST be on disk, not RAM.
+# This works together with armbian-ramlog being DISABLED (see the journal role)
+# — that leaves /var/log on the persistent root fs, so /var/log/journal is a
+# real directory available from the first second of boot. journald then writes
+# its live store straight to disk, fsync'd every SyncIntervalSec, so an unclean
+# power-cut loses at most ~1 s (verified with a sysrq hard-reset).
 [Journal]
+Storage=persistent
 SystemMaxUse={{ journal_max_use }}
 SyncIntervalSec={{ journal_sync_interval }}

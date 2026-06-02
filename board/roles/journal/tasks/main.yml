@@ -1,17 +1,35 @@
-- name: Ensure persistent journal directory exists
+# Durable systemd journal across power-cuts.
+#
+# This board has no RTC and is routinely POWER-CUT (pulled from the car) between
+# test runs. Armbian's log2ram (armbian-ramlog) keeps /var/log on a zram (RAM)
+# device and only rsyncs it back to disk on a CLEAN shutdown — so an unclean
+# power-cut loses every log line, including the systemd journal, written since
+# boot. (Earlier we tried a /var/log/journal -> /var/log.hdd symlink + a
+# boot-time flush oneshot to dodge this; both lost the race because journald is
+# socket-activated before the symlink exists and armbian-ramlog's write path
+# calls `journalctl --relinquish-var`, pushing journald back to volatile.)
+#
+# Fix: disable armbian-ramlog. /var/log then stays the persistent root-fs
+# directory (always mounted), so journald (Storage=persistent below) writes
+# straight to disk from the first second of boot, fsync'd every
+# {{ journal_sync_interval }}. A hard reset then loses at most ~1 s. Trade-off:
+# more SD writes for all of /var/log — acceptable on a debug board, and durable
+# logs are the entire point.
+- name: Disable armbian-ramlog so /var/log is persistent (not zram)
+  ansible.builtin.lineinfile:
+    path: /etc/default/armbian-ramlog
+    regexp: '^ENABLED='
+    line: 'ENABLED=false'
+  # Effect is on the NEXT boot. We deliberately do not stop it live — that would
+  # umount zram /var/log and drop the current boot's logs.
+
+- name: Ensure persistent journal directory exists (root-fs /var/log)
   ansible.builtin.file:
-    path: "{{ journal_persistent_path }}"
+    path: /var/log/journal
     state: directory
     owner: root
     group: systemd-journal
     mode: "02755"
-
-- name: Symlink /var/log/journal to persistent path
-  ansible.builtin.file:
-    src: "{{ journal_persistent_path }}"
-    dest: /var/log/journal
-    state: link
-    force: true
 
 - name: Ensure journald drop-in directory exists
   ansible.builtin.file:
@@ -21,7 +39,7 @@
     group: root
     mode: "0755"
 
-- name: Deploy journald drop-in
+- name: Deploy journald drop-in (Storage=persistent + small SyncIntervalSec)
   ansible.builtin.template:
     src: 10-smartcar.conf.j2
     dest: /etc/systemd/journald.conf.d/10-smartcar.conf
@@ -29,3 +47,16 @@
     group: root
     mode: "0644"
   notify: Restart journald
+
+# Cleanup of the obsolete zram-era workarounds (no-ops once they're gone).
+- name: Disable obsolete journal-persist oneshot
+  ansible.builtin.systemd:
+    name: smartcar-journal-persist.service
+    enabled: false
+    state: stopped
+  failed_when: false
+
+- name: Delete obsolete journal-persist unit file
+  ansible.builtin.file:
+    path: /etc/systemd/system/smartcar-journal-persist.service
+    state: absent

@@ -19,6 +19,46 @@
     mode: "0644"
   notify: Reload networkd
 
+# Pin wlan0's MAC so the address the HU sees during DHCP matches the
+# BR/EDR address it bonded against. systemd-udevd reads .link files at
+# device-add; a `networkctl reload` triggers re-evaluation without taking
+# wlan0 down (the existing handler).
+- name: Deploy wlan0 .link (MAC persistent)
+  ansible.builtin.template:
+    src: 40-wlan0.link.j2
+    dest: /etc/systemd/network/40-wlan0.link
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload networkd
+
+# `iw dev wlan0 set power_save off` on every wlan0 appearance. The unit
+# is BindsTo= the wlan0 sysfs device, so enable-once is enough — it
+# reapplies on driver reload or reboot automatically.
+- name: Deploy wlan0 power-save off oneshot
+  ansible.builtin.copy:
+    src: wlan0-powersave-off.service
+    dest: /etc/systemd/system/wlan0-powersave-off.service
+    owner: root
+    group: root
+    mode: "0644"
+  register: network_wlan0_powersave_unit
+
+- name: Daemon-reload after wlan0-powersave unit drop  # noqa: no-handler
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: network_wlan0_powersave_unit.changed
+
+- name: Enable + start wlan0 power-save off oneshot
+  ansible.builtin.systemd:
+    name: wlan0-powersave-off.service
+    enabled: true
+    # `state: started` triggers an immediate run. BindsTo= would also start
+    # us automatically — but only on the *next* wlan0 add event. wlan0 is
+    # already present at provision time, so without state:started the
+    # oneshot doesn't fire until reboot or driver reload.
+    state: started
+
 - name: Ensure /etc/wpa_supplicant exists
   ansible.builtin.file:
     path: /etc/wpa_supplicant

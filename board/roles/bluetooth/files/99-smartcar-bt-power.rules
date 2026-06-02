@@ -1,0 +1,23 @@
+# Deployed by the `bluetooth` role.
+#
+# Two unrelated power knobs that both bite the AAW path on this hardware:
+#
+#   1. /sys/class/bluetooth/hciN/power/control — USB-attached BT
+#      controllers expose this; default `auto` lets the USB hub suspend
+#      the controller after idle, which means the car's BR/EDR page
+#      request lands on a sleeping radio and the pair times out.
+#
+#   2. /sys/class/bluetooth/hciN/idle_timeout — UART-attached BT
+#      controllers (the H618's onboard combo radio) expose this;
+#      non-zero means BlueZ idles the link layer after N ms which has
+#      the same observable effect on inbound connect requests.
+#
+# Both attributes are conditional (`TEST==`) so the rule is a no-op when
+# the controller doesn't expose them — UART HCIs lack `power/control`,
+# USB HCIs lack `idle_timeout` on most kernels.
+
+ACTION=="add", SUBSYSTEM=="bluetooth", KERNEL=="hci[0-9]*", \
+  TEST=="power/control", ATTR{power/control}="on"
+
+ACTION=="add", SUBSYSTEM=="bluetooth", KERNEL=="hci[0-9]*", \
+  TEST=="idle_timeout", ATTR{idle_timeout}="0"

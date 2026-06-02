@@ -1,0 +1,22 @@
+# Deployed by the `network` role.
+#
+# Disable nl80211 power-save on wlan0. The H618's combo radio defaults to
+# power_save=on under the in-tree driver; under bursty AA video traffic
+# the radio doses for tens of ms at a time and the HU sees STA timeouts,
+# tears down its AP, and the projection session dies.
+#
+# BindsTo so the oneshot runs when wlan0 appears (sysfs device) and stops
+# cleanly if wlan0 disappears (e.g. driver reload). Idempotent.
+
+[Unit]
+Description=Disable wlan0 WiFi power-save
+After=sys-subsystem-net-devices-wlan0.device
+BindsTo=sys-subsystem-net-devices-wlan0.device
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/iw dev wlan0 set power_save off
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sys-subsystem-net-devices-wlan0.device

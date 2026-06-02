@@ -1,0 +1,19 @@
+# Deployed by the `network` role.
+#
+# Pin wlan0's MAC to the kernel-assigned address (the one BlueZ uses for
+# BR/EDR bond identification) so the address the HU sees in its DHCP
+# offer / WiFi probe matches the one it bonded against over BR/EDR.
+#
+# Some HUs (Audi MMI ≥ 2021 in particular) cross-check the STA MAC at
+# DHCP time against the BD_ADDR bond. systemd-udevd's stock default on
+# Debian Trixie is `MACAddressPolicy=persistent`, but several upstream
+# images (Armbian / OrangePi vendor) override it to `random`. Forcing
+# `persistent` here is idempotent on a healthy image and corrective on
+# a misconfigured one.
+
+[Match]
+OriginalName=wlan0
+
+[Link]
+MACAddressPolicy=persistent
+NamePolicy=keep kernel
